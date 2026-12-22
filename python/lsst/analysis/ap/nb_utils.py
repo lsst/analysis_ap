@@ -47,6 +47,7 @@ from typing import Any
 import lsst.afw.display
 import lsst.afw.table
 import lsst.geom
+from lsst.ap.association.utils import getAcceptedTrails
 from lsst.daf.butler import DatasetNotFoundError
 from lsst.images import Box
 from lsst.analysis.ap import plotImageSubtractionCutouts
@@ -1174,24 +1175,22 @@ def _group_sources_by_flag(table, flag_names, palette=_FLAG_PALETTE):
 
 def _line_segments_from(source_table, wcs, *, flag_col, angle_col, ctype,
                         length_col=None, fixed_length=None,
-                        min_length=None, length_scale=1.0, thickness=1.5):
+                        length_scale=1.0, thickness=1.5):
     """Build centered line-segment endpoints from a source catalog.
 
     Sources are selected by ``flag_col`` (rows where the boolean column
-    is True) when given, then optionally by ``length_col > min_length``
-    (only meaningful when ``length_col`` is set), then always by
-    ``sky_source == False`` when that column is present. Endpoints are
-    the source centroid ± half the (scaled) length along ``angle_col``.
+    is True) when given, then always by ``sky_source == False`` when
+    that column is present. Endpoints are the source centroid +/- half
+    the (scaled) length along ``angle_col``.
 
-    Exactly one of ``length_col`` (per-source measurement, e.g.
-    ``ext_trailedSources_Naive_length`` in pixels) or ``fixed_length``
-    (constant, in pixels — used for markers whose real separation is
-    below display resolution) must be given. Length units are pixels
-    and angle units are radians in the detector frame, matching the
-    raw ``ip_diffim`` and ``ext_trailedSources`` measurement outputs
+    Exactly one of ``length_col`` (per-source measurement, in pixels) or
+    ``fixed_length`` (constant, in pixels; used for markers whose real
+    separation is below display resolution) must be given. Length units
+    are pixels and angle units are radians in the detector frame, matching
+    the raw ``ip_diffim`` and ``ext_trailedSources`` measurement outputs
     on ``dia_source_unfiltered``. ``length_scale`` multiplies measured
-    lengths after filtering; it is a no-op when ``fixed_length`` is
-    used, since a "fixed" length by definition is not magnified.
+    lengths; it is a no-op when ``fixed_length`` is used, since a "fixed"
+    length by definition is not magnified.
 
     ``thickness`` is the stroke width forwarded to ``afw_display.line``;
     stored as ``size`` in the returned dict.
@@ -1215,8 +1214,6 @@ def _line_segments_from(source_table, wcs, *, flag_col, angle_col, ctype,
             length = np.full(len(source_table), fixed_length, dtype=float)
     except KeyError:
         return None
-    if length_col is not None and min_length is not None:
-        mask = mask & (length > min_length)
     try:
         mask = mask & ~np.asarray(source_table["sky_source"], dtype=bool)
     except KeyError:
@@ -1233,6 +1230,40 @@ def _line_segments_from(source_table, wcs, *, flag_col, angle_col, ctype,
     return {"x1": x0 - dx, "y1": y0 - dy,
             "x2": x0 + dx, "y2": y0 + dy,
             "ctype": ctype, "size": thickness}
+
+
+def _trail_segments_from(source_table, wcs, *, length_scale=1.0):
+    """Build line segments along the accepted Veres trail fits.
+
+    The segments are centered on the fitted trail centroids, which can be
+    several pixels from the slot centroids in ``dia_source_unfiltered``.
+
+    Parameters
+    ----------
+    source_table : `lsst.afw.table.SourceCatalog` or `None`
+        Sources measured by the ``ext_trailedSources_Veres`` plugin.
+    wcs : `lsst.images.SkyProjection` or `lsst.afw.geom.SkyWcs`
+        Transform from sky to pixel coordinates.
+    length_scale : `float`, optional
+        Factor applied to the drawn length of each trail.
+
+    Returns
+    -------
+    segments : `dict` or `None`
+        Line segments in the form returned by `_line_segments_from`, or
+        `None` if there are no accepted trails or no Veres columns.
+    """
+    if source_table is None or len(source_table) == 0:
+        return None
+    try:
+        accepted = getAcceptedTrails(source_table)
+        trails = astropy.table.Table({
+            name: np.asarray(source_table[f"ext_trailedSources_Veres_{name}"])[accepted]
+            for name in ("ra", "dec", "length", "angle")})
+    except KeyError:
+        return None
+    return _line_segments_from(trails, wcs, flag_col=None, length_col="length", angle_col="angle",
+                               ctype="magenta", length_scale=length_scale)
 
 
 @dataclass
@@ -1443,17 +1474,11 @@ def _collect_overlays(butler, data_id, wcs, *,
             angle_col="ip_diffim_DipoleFit_orientation",
             ctype="white", fixed_length=10.0, thickness=3.0)
 
-    # 3 px threshold: below this the trail measurement is dominated by
-    # noise on point-like sources. Long-trailed sources removed by
-    # filterDiaSource still show up via ``show_trailed`` as ``x`` markers.
+    # Long-trailed sources removed by filterDiaSource also show up via
+    # ``show_trailed`` as ``x`` markers.
     trail_segments = None
     if show_trail_geometry:
-        trail_segments = _line_segments_from(
-            unfiltered, wcs, flag_col=None,
-            length_col="ext_trailedSources_Naive_length",
-            angle_col="ext_trailedSources_Naive_angle",
-            ctype="magenta", min_length=3.0,
-            length_scale=line_length_scale)
+        trail_segments = _trail_segments_from(unfiltered, wcs, length_scale=line_length_scale)
 
     return _OverlayData(
         overlays=overlays,
@@ -1742,17 +1767,16 @@ def display_images(butler, visit, detector, backend="firefly", *,
         unfiltered catalog rather than the standardized or APDB catalogs
         because ``filterDiaSource`` removes dipoles before those stages.
     show_trail_geometry : `bool`, optional
-        If True, draw a magenta line segment along
-        ``ext_trailedSources_Naive_angle`` with length
-        ``ext_trailedSources_Naive_length`` for every source in
-        ``dia_source_unfiltered`` whose trail length exceeds 3 px.
-        Long-trailed sources removed by ``filterDiaSource`` still show
-        up separately under ``show_trailed`` as ``x`` markers.
+        If True, draw a magenta line segment along the fitted trail of
+        every source in ``dia_source_unfiltered`` with an accepted
+        ``ext_trailedSources_Veres`` fit, centered on the fitted centroid.
+        Nothing is drawn for runs without the Veres columns. Long-trailed
+        sources removed by ``filterDiaSource`` also show up separately
+        under ``show_trailed`` as ``x`` markers.
     line_length_scale : `float`, optional
         Multiplicative factor applied to the drawn length of the trail
-        line segments *after* the 3 px trail filter, so a below-threshold
-        trail stays hidden regardless of the scale. Does not affect the
-        dipole marker, which is drawn at a fixed 10 px length by design.
+        line segments. Does not affect the dipole marker, which is drawn
+        at a fixed 10 px length by design.
         Default 1.0 (draw trails at their measured length); use larger
         values to make short trails easier to see against the image.
     label_size : `int`, optional
