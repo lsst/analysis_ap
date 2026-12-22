@@ -91,10 +91,10 @@ Two overlays are geometric rather than positional.
 a dipole, oriented along ``ip_diffim_DipoleFit_orientation``; the length is fixed
 because the fitted separation is sub-pixel for nearly all of them, so the segment is a
 marker of orientation, not of extent.
-``show_trail_geometry`` draws a magenta segment along
-``ext_trailedSources_Naive_angle`` at the measured trail length for trails longer than
-3 px, and ``line_length_scale`` scales the drawn length (but not the 3 px threshold) so
-short trails can be made visible.
+``show_trail_geometry`` draws a magenta segment along each trail with an accepted
+``ext_trailedSources_Veres`` fit, centered on the fitted centroid, and
+``line_length_scale`` scales the drawn length so short trails can be made visible.
+Runs without the Veres columns get no trail segments.
 Both come from the unfiltered catalog, because ``filterDiaSource`` removes dipoles and
 long trails before the later stages.
 
